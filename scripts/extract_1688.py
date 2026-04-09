@@ -1,25 +1,12 @@
 #!/usr/bin/env python3
 """
 Extract 1688 same-style products from Miaoshou ERP for Shopee products.
-Uses CDP WebSocket + React fiber traversal + Input.dispatchMouseEvent for accurate row targeting.
+Uses CDP WebSocket + React fiber traversal + DOM events for reliable dropdown triggering.
+Opens 1688 pages in new tabs to keep main search page intact.
 """
 import asyncio, json, websockets, urllib.request, time, os, argparse
 
 CDP_PORT = 18800
-
-async def cdp_mouse(ws, x, y, action='click'):
-    """Simulate real mouse events via CDP Input domain."""
-    events = []
-    if action in ('move', 'click'):
-        events.append(('mouseMoved', {}))
-    if action == 'click':
-        events.append(('mousePressed', {'button': 'left', 'clickCount': 1}))
-        events.append(('mouseReleased', {'button': 'left', 'clickCount': 1}))
-    for evt_type, extra in events:
-        params = {'type': evt_type, 'x': x, 'y': y}
-        params.update(extra)
-        await ws.send(json.dumps({'id': 1, 'method': 'Input.dispatchMouseEvent', 'params': params}))
-        await ws.recv()
 
 async def cdp_eval(ws, expr):
     await ws.send(json.dumps({'id': 1, 'method': 'Runtime.evaluate',
@@ -42,26 +29,28 @@ def get_iframe_id(timeout=12):
         time.sleep(0.5)
     return None
 
-def get_new_1688_page(timeout=8):
-    """Check for a new page tab that opened with 1688/cross_pallet content."""
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{CDP_PORT}/json/list') as resp:
-                targets = json.loads(resp.read())
-            for t in targets:
-                url = t.get('url', '')
-                if t['type'] == 'page' and 'cross_pallet/1688' in url:
-                    return t['id'], url
-        except: pass
-        time.sleep(0.5)
-    return None, None
+def get_main_tab():
+    with urllib.request.urlopen(f'http://127.0.0.1:{CDP_PORT}/json/list') as resp:
+        targets = json.loads(resp.read())
+    for t in targets:
+        if t['type'] == 'page' and 'erp.91miaoshou.com' in t.get('url', ''):
+            return t['id']
+    return None
+
+def close_extra_tabs(main_tab):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{CDP_PORT}/json/list') as resp:
+            targets = json.loads(resp.read())
+        for t in targets:
+            if t['type'] == 'page' and t['id'] != main_tab:
+                try: urllib.request.urlopen(f'http://127.0.0.1:{CDP_PORT}/json/close/{t["id"]}')
+                except: pass
+    except: pass
 
 async def setup_shopee_page(ws, keyword, site_index=1):
     """Navigate to Shopee search, select site, search keyword."""
     await cdp_eval(ws, 'window.location.href = "/common_collect_box/selecting_products_shopee";')
-    await asyncio.sleep(4)
-    # Select site
+    await asyncio.sleep(5)
     await cdp_eval(ws, f'''
     (function() {{
         var items = document.querySelectorAll("[data-v-83279dca].pro-text-item");
@@ -69,7 +58,6 @@ async def setup_shopee_page(ws, keyword, site_index=1):
     }})()
     ''')
     await asyncio.sleep(2)
-    # Type keyword using execCommand (works with Vue/React)
     kw_escaped = keyword.replace('\\', '\\\\').replace('"', '\\"')
     await cdp_eval(ws, f'''
     (function() {{
@@ -79,89 +67,91 @@ async def setup_shopee_page(ws, keyword, site_index=1):
             document.execCommand('selectAll');
             document.execCommand('insertText', false, "{kw_escaped}");
             input.dispatchEvent(new Event('input', {{bubbles: true}}));
-            input.dispatchEvent(new Event('change', {{bubbles: true}}));
         }}
     }})()
     ''')
     await asyncio.sleep(0.5)
-    # Click search
     await cdp_eval(ws, '''
     (function() {
         var btns = document.querySelectorAll('button');
         for (var b of btns) { if (b.textContent.trim() === '搜索') { b.click(); return; } }
     })()
     ''')
-    await asyncio.sleep(6)
+    await asyncio.sleep(8)
+    # Intercept window.open globally
+    await cdp_eval(ws, 'window.__capturedUrl = null; window.open = function(url) { window.__capturedUrl = url; return null; };')
 
 async def click_find_1688(ws, row_index):
     """
-    Click 找同款→1688同款 on a specific table row using CDP mouse events.
-    CRITICAL: DOM .click() doesn't work correctly because all rows share one
-    jx-dropdown popper — .click() always triggers the last row's popper.
-    Must use Input.dispatchMouseEvent to simulate real mouse movement.
+    Trigger 找同款→1688同款 via DOM events (NOT CDP mouse events).
+    Returns captured URL or None.
+
+    CRITICAL: Must use DOM mouseenter/mouseover to trigger jx-dropdown,
+    and DOM click() on the popper's 1688同款 li element.
+    CDP Input.dispatchMouseEvent does NOT work — Miaoshou's dropdown
+    component only listens for DOM-level mouse events.
     """
-    # Get button coords for target row
-    btn_coords = await cdp_eval(ws, f"""
+    # Reset captured URL
+    await cdp_eval(ws, 'window.__capturedUrl = null;')
+    await asyncio.sleep(0.3)
+
+    # Dispatch mouseenter/mouseover on the 找同款 button
+    btn_found = await cdp_eval(ws, f"""
     (function() {{
         var rows = document.querySelectorAll('table tbody tr');
         var btns = rows[{row_index}].querySelectorAll('button');
         for (var b of btns) {{
             if (b.innerText.trim() === '找同款' && b.getAttribute('aria-haspopup') === 'menu') {{
-                var r = b.getBoundingClientRect();
-                return JSON.stringify([r.x + r.width/2, r.y + r.height/2]);
+                b.dispatchEvent(new MouseEvent('mouseenter', {{bubbles: true}}));
+                b.dispatchEvent(new MouseEvent('mouseover', {{bubbles: true}}));
+                return true;
             }}
         }}
-        return null;
+        return false;
     }})()
     """)
-    if not btn_coords:
-        return False
-    bx, by = json.loads(btn_coords)
-
-    # Hover on button to open dropdown
-    await cdp_mouse(ws, bx, by, 'move')
+    if not btn_found:
+        return None
     await asyncio.sleep(1)
 
-    # Get 1688同款 item coords from visible popper
-    item_coords = await cdp_eval(ws, """
+    # Click 1688同款 via DOM click on visible popper
+    clicked = await cdp_eval(ws, """
     (function() {
-        var poppers = document.querySelectorAll('.jx-dropdown__popper');
-        for (var i = 0; i < poppers.length; i++) {
-            var s = getComputedStyle(poppers[i]);
-            if (s.display !== 'none' && poppers[i].innerText.includes('1688')) {
-                var items = poppers[i].querySelectorAll('li, .jx-dropdown__item');
-                for (var item of items) {
-                    if (item.innerText.trim() === '1688同款') {
-                        var r = item.getBoundingClientRect();
-                        return JSON.stringify([r.x + r.width/2, r.y + r.height/2]);
-                    }
+        var p = document.querySelectorAll('.jx-dropdown__popper');
+        for (var i = 0; i < p.length; i++) {
+            if (getComputedStyle(p[i]).display !== 'none') {
+                var items = p[i].querySelectorAll('li');
+                for (var it of items) {
+                    if (it.innerText.trim() === '1688同款') { it.click(); return true; }
                 }
             }
         }
-        return null;
+        return false;
     })()
     """)
-    if not item_coords:
-        return False
-    ix, iy = json.loads(item_coords)
+    if not clicked:
+        return None
+    await asyncio.sleep(1)
 
-    # Hover and click 1688同款
-    await cdp_mouse(ws, ix, iy, 'move')
-    await asyncio.sleep(0.5)
-    await cdp_mouse(ws, ix, iy, 'click')
+    return await cdp_eval(ws, 'window.__capturedUrl')
+
+async def open_1688_tab(ws, url):
+    """Open URL in new tab via CDP Target.createTarget. Returns (tab_id, iframe_id)."""
+    full_url = 'https://erp.91miaoshou.com' + url if url.startswith('/') else url
+    await ws.send(json.dumps({'id': 1, 'method': 'Target.createTarget',
+        'params': {'url': full_url, 'newWindow': False}}))
+    resp = json.loads(await ws.recv())
+    new_tab = resp.get('result', {}).get('targetId')
+    if not new_tab:
+        return None, None
     await asyncio.sleep(5)
+    iframe_id = get_iframe_id(timeout=10)
+    return new_tab, iframe_id
 
-    # Check if a new page opened or iframe appeared
-    page_id, page_url = get_new_1688_page(timeout=5)
-    if page_id:
-        # Navigate main tab to same URL (same-tab workaround for popup blocker)
-        await cdp_eval(ws, f'window.location.href = "{page_url}";')
-        await asyncio.sleep(5)
-        return True
-
-    # Check for iframe (popup might have been blocked but iframe loaded)
-    iframe_id = get_iframe_id(timeout=5)
-    return iframe_id is not None
+def close_tab(tab_id):
+    if tab_id:
+        try: urllib.request.urlopen(f'http://127.0.0.1:{CDP_PORT}/json/close/{tab_id}')
+        except: pass
 
 async def extract_from_iframe(iframe_id, sort_by_sales=True):
     """Extract 1688 products from iframe via React fiber."""
@@ -195,15 +185,10 @@ async def extract_from_iframe(iframe_id, sort_by_sales=True):
                             var pInfos = v.purchaseInfos || [];
                             var minOrder = pInfos.find(function(p) { return p.label === '起批量'; });
                             products.push({
-                                itemId: v.itemId,
-                                title: v.title || '',
-                                price: v.itemPrice,
-                                image: v.imageUrl,
-                                link: 'https://detail.1688.com/offer/' + v.itemId + '.html',
-                                supplier: pInfo.companyName || '',
+                                itemId: v.itemId, title: v.title || '', price: v.itemPrice, image: v.imageUrl,
+                                link: 'https://detail.1688.com/offer/' + v.itemId + '.html', supplier: pInfo.companyName || '',
                                 isFactory: (v.offerTags || []).some(function(t) { return t.includes('源头工厂'); }),
-                                salesNum: v.salesNum || 0,
-                                minOrder: minOrder ? minOrder.value : '',
+                                salesNum: v.salesNum || 0, minOrder: minOrder ? minOrder.value : '',
                                 minOrderQty: minOrder ? minOrder.originValue : 0,
                             });
                             break;
@@ -230,7 +215,10 @@ async def main():
     parser.add_argument('--output', default='shopee_1688_results.json', help='Output JSON path')
     args = parser.parse_args()
 
-    async with websockets.connect(f'ws://127.0.0.1:{CDP_PORT}/devtools/page/{args.shopee_tab}') as ws:
+    tab = args.shopee_tab
+    close_extra_tabs(tab)
+
+    async with websockets.connect(f'ws://127.0.0.1:{CDP_PORT}/devtools/page/{tab}') as ws:
         print(f"Setting up Shopee search: {args.keyword}")
         await setup_shopee_page(ws, args.keyword, args.site_index)
 
@@ -239,35 +227,36 @@ async def main():
             print(f"\n{'='*50}")
             print(f"Product #{idx + 1}")
 
-            success = await click_find_1688(ws, idx)
-            if not success:
-                print("  ❌ Failed to open 1688同款")
+            url = await click_find_1688(ws, idx)
+            if not url:
+                print("  ❌ Failed to trigger 找同款")
                 all_results.append({"rank": idx+1, "1688_matches": []})
-                await setup_shopee_page(ws, args.keyword, args.site_index)
                 continue
 
-            iframe_id = get_iframe_id(timeout=12)
+            new_tab, iframe_id = await open_1688_tab(ws, url)
             if not iframe_id:
                 print("  ❌ No iframe found")
                 all_results.append({"rank": idx+1, "1688_matches": []})
-                await setup_shopee_page(ws, args.keyword, args.site_index)
+                close_tab(new_tab)
+                close_extra_tabs(tab)
                 continue
 
             print(f"  ✅ iframe: {iframe_id[:12]}")
             products = await extract_from_iframe(iframe_id)
             relevant = [p for p in products if any(k in p.get('title','') for k in args.filter_keywords)]
-            relevant.sort(key=lambda x: int(x.get('salesNum', 0) or 0), reverse=True)
+            relevant.sort(key=lambda x: (10000 if x.get('isFactory') else 0) + int(x.get('salesNum', 0) or 0), reverse=True)
             top = relevant[:args.top_n]
 
             all_results.append({"rank": idx+1, "1688_matches": top})
             print(f"  Total: {len(products)}, Relevant: {len(relevant)}, Top {args.top_n}:")
             for j, m in enumerate(top):
-                print(f"    {j+1}. ¥{m['price']} | sales:{m['salesNum']} | factory:{m['isFactory']} | {m['title'][:40]}")
+                f = "🏭" if m['isFactory'] else "  "
+                print(f"    {j+1}. ¥{m['price']} | sales:{m['salesNum']} | {f} | {m['title'][:40]}")
                 print(f"       🔗 {m['link']}")
 
-            # Navigate back
-            print("  Returning to Shopee page...")
-            await setup_shopee_page(ws, args.keyword, args.site_index)
+            # Cleanup: close new tab and any extra tabs
+            close_tab(new_tab)
+            close_extra_tabs(tab)
 
     with open(args.output, 'w') as f:
         json.dump(all_results, f, ensure_ascii=False, indent=2)

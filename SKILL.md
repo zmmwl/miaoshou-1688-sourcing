@@ -5,11 +5,11 @@ description: Find 1688 same-style suppliers for Shopee/e-commerce products via M
 
 # Miaoshou ERP 1688 Sourcing
 
-Find 1688 same-style suppliers via Miaoshou ERP's built-in image search. Bypasses popup blockers by navigating in the same tab.
+Find 1688 same-style suppliers via Miaoshou ERP's built-in image search.
 
 ## Prerequisites
 
-- **OpenClaw browser** running with `--browser-profile openclaw` on CDP port **18800**
+- **Chrome** launched with remote debugging: `/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome --remote-debugging-port=18800 --user-data-dir=~/.chrome-debug`
 - **Miaoshou ERP** logged in at `erp.91miaoshou.com`
 - **Python packages**: `websockets` (`pip3 install websockets`), `openpyxl` (`pip3 install openpyxl`)
 
@@ -29,24 +29,23 @@ Use CDP WebSocket to enumerate product cards. Capture: name, price, monthly/tota
 
 ### 3. Get 1688 same-style results per product
 
-**Critical: popup blocker workaround.** Miaoshou opens `window.open()` for the 1688 page, which Chrome blocks. Solution:
-
-1. Intercept `window.open` to capture the URL
-2. Navigate to that URL in the **same tab** via `window.location.href`
-3. This loads the `alibaba_cross_hot_spots` page which embeds a 1688 iframe (`aibuy.1688.com`)
+**Strategy: open 1688 page in new tab, keep main tab on search results.**
 
 For each product:
-- Click "找同款" button → dropdown appears with "1688同款"
-- Click "1688同款" (captured URL via monkey-patched `window.open`)
-- Navigate to captured URL in same tab
-- Wait for iframe to appear in CDP targets (`type="iframe"`, URL contains `aibuy.1688.com`)
+1. **Intercept `window.open`** — monkey-patch before clicking to capture the URL
+2. **Trigger dropdown via DOM events** — `dispatchEvent(new MouseEvent('mouseenter/mouseover'))` on the 找同款 button
+3. **Click 1688同款 via DOM** — `it.click()` on the visible popper's `li` element
+4. **Open new tab via CDP** — `Target.createTarget` with the captured URL
+5. **Extract from iframe** — connect to iframe in the new tab
+6. **Close new tab** — main tab never leaves search results
+
+This avoids the popup blocker entirely and keeps the search page intact for all 10+ products.
 
 ### 4. Extract 1688 product data from iframe
 
 The 1688 iframe is a React app. Extract via **React fiber tree traversal**:
 
 ```javascript
-// Product container selector (may change with 1688 UI updates)
 var divs = document.querySelectorAll('.infoItemContent--j0dSVMG8');
 var fiberKey = Object.keys(divs[0]).find(k => k.startsWith('__reactFiber'));
 // Walk up fiber tree (up to 30 levels) to find props with itemId
@@ -58,16 +57,11 @@ var fiberKey = Object.keys(divs[0]).find(k => k.startsWith('__reactFiber'));
 - `offerTags` (contains "源头工厂" if factory)
 - `purchaseInfos` (contains "起批量" with `originValue`)
 - `salesNum` (90-day sales)
-- `repurchaseRate`, `compositeScore`
 - Construct link: `https://detail.1688.com/offer/{itemId}.html`
 
 **Sort by sales**: Click "按销量排序" in iframe before extraction.
 
-### 5. Navigate back and repeat
-
-After extraction, navigate back: `window.location.href = "/common_collect_box/selecting_products_shopee"`, re-select site, re-search, then process next product.
-
-### 6. Generate Excel report
+### 5. Generate Excel report
 
 Use `scripts/generate_excel.py` with the collected JSON data.
 
@@ -121,41 +115,59 @@ python3 scripts/generate_excel.py --input results.json --output report.xlsx
 ### CDP Target Types
 
 - **`type="page"`**: Regular browser tabs. Miaoshou pages are here.
-- **`type="iframe"`**: Embedded iframes. 1688 results live here. `openclaw browser` CLI cannot access these — must use **direct CDP WebSocket**: `ws://127.0.0.1:18800/devtools/page/{iframe_id}`
+- **`type="iframe"`**: Embedded iframes. 1688 results live here. Must use **direct CDP WebSocket**: `ws://127.0.0.1:{PORT}/devtools/page/{iframe_id}`
 
 ### Discovering iframe ID
 
 ```bash
-curl http://127.0.0.1:18800/json/list | python3 -m json.tool
+curl http://127.0.0.1:{PORT}/json/list | python3 -m json.tool
 # Filter: type=="iframe" && url contains "aibuy.1688.com"
 ```
 
-### ⚠️ CRITICAL: Use CDP Input.dispatchMouseEvent for clicks
+### ✅ CRITICAL: Use DOM mouseenter/mouseover for dropdown
 
-**Bug:** All rows' "找同款" buttons share a single `jx-dropdown__popper` instance. Using DOM `.click()` always triggers the **last row's** popper — regardless of which button you click. This causes all products to return identical 1688 results.
+**Bug:** CDP `Input.dispatchMouseEvent` does NOT trigger Miaoshou's `jx-dropdown` component — it listens for DOM-level `mouseenter`/`mouseover` events, not CDP synthetic mouse events.
 
-**Fix:** Use `Input.dispatchMouseEvent` to simulate real mouse movement:
+**Fix:** Dispatch DOM events directly on the button element:
 
-1. Get the target row's button `getBoundingClientRect()`
-2. `Input.dispatchMouseEvent` type=`mouseMoved` to button coords → opens correct dropdown
-3. Get the visible popper's "1688同款" item coords
-4. `Input.dispatchMouseEvent` click on that item
-5. If popup opens a new tab, get its URL via `/json/list`, then navigate main tab to same URL
-
-```python
-# Hover on target row's 找同款 button
-await cdp_mouse(ws, btn_x, btn_y, 'move')
-await asyncio.sleep(1)
-# Click 1688同款 in the now-visible popper
-await cdp_mouse(ws, item_x, item_y, 'click')
+```javascript
+// Trigger dropdown on target row's 找同款 button
+var rows = document.querySelectorAll('table tbody tr');
+var btns = rows[rowIndex].querySelectorAll('button');
+for (var b of btns) {
+    if (b.innerText.trim() === '找同款' && b.getAttribute('aria-haspopup') === 'menu') {
+        b.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
+        b.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+    }
+}
+// Then click 1688同款 via DOM on the visible popper
+var p = document.querySelectorAll('.jx-dropdown__popper');
+for (var i=0;i<p.length;i++) {
+    if (getComputedStyle(p[i]).display !== 'none') {
+        var items = p[i].querySelectorAll('li');
+        for (var it of items) {
+            if (it.innerText.trim() === '1688同款') { it.click(); }
+        }
+    }
+}
 ```
 
-### Popup Blocker Workaround
+### ✅ CRITICAL: Use Target.createTarget for 1688 page
 
-If `window.open()` popup is blocked:
-1. Check `/json/list` for a new page with `cross_pallet/1688` in URL
-2. Navigate main tab to that URL: `window.location.href = newPageUrl`
-3. Close the blocked popup tab via `/json/close/{tabId}`
+**Bug:** Navigating the main tab to the 1688 page (via `window.location.href`) destroys the search results. Also, `history.back()` doesn't reliably return to the search page.
+
+**Fix:** Open the 1688 URL in a **new tab** via CDP, extract from its iframe, then close it. Main tab stays on search results the entire time.
+
+```python
+# Intercept window.open
+await cdp_eval(ws, 'window.open = function(url) { window.__capturedUrl = url; return null; };')
+# ... click 找同款 → 1688同款 ...
+captured = await cdp_eval(ws, 'window.__capturedUrl')
+# Open in new tab via CDP Target.createTarget
+await ws.send(json.dumps({'id': 1, 'method': 'Target.createTarget',
+    'params': {'url': 'https://erp.91miaoshou.com' + captured, 'newWindow': False}}))
+# Extract from iframe in new tab, then close it
+```
 
 ### Search Input: Use execCommand
 
@@ -195,9 +207,15 @@ function extractProducts() {
 }
 ```
 
+### Keyword Constraints
+
+- Miaoshou search only works with **short single keywords** (e.g. "鲨鱼夹", "锁骨链")
+- Multi-word searches like "鲨鱼夹 大肠圈 抓夹" return **0 results**
+- Verified working keywords: 鲨鱼夹(16行), 锁骨链(14行), 戒指(20行), 手绳(19行), 胸针(20行), 耳環 無耳洞(20行)
+
 ## Limitations
 
 - CSS selectors like `.infoItemContent--j0dSVMG8` may change with 1688 UI updates — if extraction returns empty, inspect the page for updated selectors
 - Miaoshou's "1688同款" image search quality varies — some products return irrelevant matches
-- The popup blocker workaround requires same-tab navigation, losing the original page state (must re-navigate back each time)
+- Must use `--user-data-dir` when launching Chrome with `--remote-debugging-port` on macOS
 - Shopee search results order may differ between sessions
